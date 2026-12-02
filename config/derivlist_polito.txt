@@ -60,3 +60,43 @@ deriv   syn_polito_rv32ik      rv32e    syn_polito_rv32e
 ZKND_SUPPORTED          1
 ZKNE_SUPPORTED          1
 ZKNH_SUPPORTED          1
+
+# F extension: single-precision floating point (the FPU, with its register file).
+deriv   syn_polito_rv32if      rv32e    syn_polito_rv32e
+F_SUPPORTED             1
+
+# F and D: single- and double-precision floating point.
+deriv   syn_polito_rv32ifd     rv32e    syn_polito_rv32if
+D_SUPPORTED             1
+
+# Counters: Zicntr and Zihpm with 7 counters (cycle, time, instret and four
+# hardware performance counters).
+deriv   syn_polito_rv32icnt    rv32e    syn_polito_rv32e
+ZICNTR_SUPPORTED        1
+ZIHPM_SUPPORTED         1
+COUNTERS                12'd7
+
+# Physical memory protection with 16 entries (the RTL supports 0, 16 or 64).
+deriv   syn_polito_rv32ipmp    rv32e    syn_polito_rv32e
+PMP_ENTRIES             32'd16
+
+# Supervisor mode and Sv32 virtual memory, with 8-entry TLBs.
+deriv   syn_polito_rv32isv     rv32e    syn_polito_rv32e
+S_SUPPORTED             1
+SV32_SUPPORTED          1
+ITLB_ENTRIES            32'd8
+DTLB_ENTRIES            32'd8
+
+# A extension: atomic memory operations (Zaamo) and load-reserved/store-conditional (Zalrsc).
+deriv   syn_polito_rv32ia      rv32e    syn_polito_rv32e
+ZAAMO_SUPPORTED         1
+ZALRSC_SUPPORTED        1
+
+# Zicond: integer conditional operations (czero.eqz, czero.nez).
+deriv   syn_polito_rv32izicond rv32e    syn_polito_rv32e
+ZICOND_SUPPORTED        1
+
+# Zbkb and Zbkx: bit manipulation for cryptography (pack, brev8, zip, unzip, xperm).
+deriv   syn_polito_rv32izbk    rv32e    syn_polito_rv32e
+ZBKB_SUPPORTED          1
+ZBKX_SUPPORTED          1
