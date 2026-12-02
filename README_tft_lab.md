@@ -16,14 +16,43 @@ The course configurations are the derivatives of `config/derivlist_polito.txt`
 | --- | --- |
 | `syn_polito_rv32e` | RV32I + Zicsr, no M extension, no caches, user mode, no PMP, AHB bus, reset vector `0x80000000` (the labs) |
 | `syn_polito_rv32im` | the same plus the M extension (multiply and divide, 2 bits per cycle) |
+| `syn_polito_rv32ic` | `syn_polito_rv32e` plus compressed instructions (Zca, Zcb) |
+| `syn_polito_rv32ib` | `syn_polito_rv32e` plus bit manipulation (Zba, Zbb, Zbc, Zbs) |
+| `syn_polito_rv32ik` | `syn_polito_rv32e` plus scalar cryptography (Zknd, Zkne, Zknh) |
 
 `bin/run_cvw.py` generates the `config.vh` of the selected configuration under
 `run/<config>/config/`, as `derivgen.pl` would; `make deriv` is not needed. It
 refuses combinations known to break the flow: `M_SUPPORTED` without
 `ZMMUL_SUPPORTED` (the netlist would have no multiply/divide unit), caches and
-branch prediction (`testbench/cvw_tb.sv` does not support them yet).
-`python3 bin/run_cvw.py march --config <name>` prints the GCC `-march` string of
-a configuration.
+branch prediction (`testbench/cvw_tb.sv` does not support them yet). A
+configuration, once released, is never changed: another choice of parameters is
+a new derivative with its own name.
+
+What a program needs to know about a configuration comes from its `config.vh`:
+
+- `python3 bin/run_cvw.py march --config <name>` prints the GCC `-march` string;
+- `python3 bin/run_cvw.py swconfig --config <name> --out <folder>` writes
+  `cvw_config.h` (every integer parameter as `CVW_<NAME>`, for instance
+  `CVW_PMP_ENTRIES`, `CVW_M_SUPPORTED`) and `cvw_config.mk` (`CVW_MARCH`,
+  `CVW_MABI`, and `CVW_PROVIDES`, the extensions a test may require).
+
+### Reference netlists
+
+Two versions of Design Compiler map the same RTL to different netlists, with
+different fault counts. To compare numbers, everybody simulates and grades the
+same netlist: the maintainers synthesize each configuration once and distribute
+its `gate/<config>/` folder as a zip (the netlist, the cell models, `synthesis.json`
+and `reference.json`; not versioned here).
+
+```bash
+python3 bin/run_cvw.py install-gate --config syn_polito_rv32im <zip>   # into gate/syn_polito_rv32im/
+python3 bin/run_cvw.py pack-gate --config syn_polito_rv32im --name <name> --out <zip>   # maintainers
+```
+
+`install-gate` refuses a netlist synthesized from other RTL or another version of
+the configuration. Gate-level runs and Z01X runs record which netlist they used
+(`netlist` in `latest_gate.json` and `zoix/latest.json`): the reference one, or a
+local synthesis. `run_synthesis.sh` replaces the reference netlist with a local one.
 
 The self-test suite of the course, [`cvw-sbst`](https://github.com/cad-polito-it/cvw-sbst),
 is cloned inside this checkout and drives these commands with its own programs

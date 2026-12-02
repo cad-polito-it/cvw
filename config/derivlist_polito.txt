@@ -4,6 +4,9 @@
 #   deriv <name> <base> [<parent>]   then one 'PARAMETER value' per line.
 # A derivative with a parent first takes all the parent's lines, then its own.
 # bin/run_cvw.py rejects combinations known to break the flow (see check_configuration).
+# Every choice of parameters is a derivative with its own name. A derivative that has
+# been released is never changed: its reference netlist, fault counts and baselines
+# refer to it. A different choice is a new derivative, usually a child of an old one.
 
 # Base configuration (Lab 6): RV32I + Zicsr (E_SUPPORTED 0), no M, no caches.
 deriv   syn_polito_rv32e       rv32e
@@ -36,3 +39,24 @@ deriv   syn_polito_rv32im      rv32e    syn_polito_rv32e
 M_SUPPORTED             1
 ZMMUL_SUPPORTED         1
 IDIV_BITSPERCYCLE       32'd2
+
+# C extension: compressed instructions (Zca) and the extra compressed loads,
+# stores and bit operations of Zcb. Adds the decompressor and the spill logic of
+# the fetch unit (instructions that cross a 32-bit word).
+deriv   syn_polito_rv32ic      rv32e    syn_polito_rv32e
+ZCA_SUPPORTED           1
+ZCB_SUPPORTED           1
+
+# Bit manipulation: Zba, Zbb, Zbs (the B extension) and Zbc (carry-less multiply).
+deriv   syn_polito_rv32ib      rv32e    syn_polito_rv32e
+ZBA_SUPPORTED           1
+ZBB_SUPPORTED           1
+ZBC_SUPPORTED           1
+ZBS_SUPPORTED           1
+
+# Scalar cryptography: AES decryption and encryption (Zknd, Zkne) and SHA-2
+# hashing (Zknh), all inside the ALU.
+deriv   syn_polito_rv32ik      rv32e    syn_polito_rv32e
+ZKND_SUPPORTED          1
+ZKNE_SUPPORTED          1
+ZKNH_SUPPORTED          1
