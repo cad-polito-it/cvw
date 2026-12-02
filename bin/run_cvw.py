@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Server-side launchers for Part 2. Requires Python 3.6+; standard library only."""
+"""Server-side launchers for the SBST flow. Requires Python 3.6+; standard library only.
+
+Every command acts on one course configuration of CVW, chosen with --config
+(default: the CVW_CONFIG environment variable, else syn_polito_rv32e). The
+configurations are the derivatives of config/derivlist_polito.txt; each one has
+its netlist in gate/<config>/ and its results in run/<config>/.
+"""
 
 import argparse
 from datetime import datetime, timezone
@@ -18,18 +24,35 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 TB = ROOT / "testbench"
 ZOIX = ROOT / "zoix"
-RUN = ROOT / "run"
-CONFIG = "syn_polito_rv32e"
-# Course derivative, kept out of config/derivlist.txt so upstream merges stay clean.
+RUN_ROOT = ROOT / "run"
+DEFAULT_CONFIG = "syn_polito_rv32e"
+# Course derivatives, kept out of config/derivlist.txt so upstream merges stay clean.
 DERIVLIST = ROOT / "config" / "derivlist_polito.txt"
-GATE = ROOT / "gate" / CONFIG
-NETLIST = GATE / "wallypipelinedcore.sv"
-LIBRARY = GATE / "techLib.v"
 # The Nangate45 files are not redistributed in this repository. Copy them into
 # lib/ or set CVW_SYNTH_DB / LIBRARY_SIM_PATH; the server copy is the fallback.
 LIB_DIRS = (ROOT / "lib", Path("/data/libraries/nangate45"))
 DB_NAME = "NangateOpenCellLibrary_typical.db"
 MODEL_NAME = "NangateOpenCellLibrary.v"
+# RISC-V GCC with the rv32i/ilp32 multilib: first installed course toolchain, else PATH.
+TOOLCHAIN_DIRS = (Path("/opt/riscv-2023.10.18/bin"), Path("/opt/cvw_toolchain/bin"))
+
+# Set by select_config(): the selected derivative, its gate folder and its run folder.
+CONFIG = DEFAULT_CONFIG
+GATE = NETLIST = LIBRARY = RUN = None
+
+
+def select_config(name):
+    global CONFIG, GATE, NETLIST, LIBRARY, RUN
+    if not re.fullmatch(r"[A-Za-z0-9_]+", name):
+        raise RuntimeError(f"Invalid configuration name: {name}")
+    CONFIG = name
+    GATE = ROOT / "gate" / name
+    NETLIST = GATE / "wallypipelinedcore.sv"
+    LIBRARY = GATE / "techLib.v"
+    RUN = RUN_ROOT / name
+
+
+select_config(DEFAULT_CONFIG)
 
 
 def rel(path):
@@ -49,6 +72,15 @@ def find_library(variable, name, preferred=None):
         if candidate.is_file():
             return candidate
     return candidates[0]  # require_file() then reports the expected location
+
+
+def toolchain_prefix():
+    if os.environ.get("CROSS_COMPILE"):
+        return os.environ["CROSS_COMPILE"]
+    for folder in TOOLCHAIN_DIRS:
+        if (folder / "riscv64-unknown-elf-gcc").is_file():
+            return str(folder / "riscv64-unknown-elf-")
+    return "riscv64-unknown-elf-"
 
 
 def ignore_folder(folder):
@@ -93,43 +125,181 @@ def run(command, cwd, log, extra_env=None):
         raise RuntimeError(f"Command exited with status {status}; see {log}")
 
 
-def write_config():
-    """Generate just the supplied derivative, leaving config/deriv untouched.
+# --- Configurations --------------------------------------------------------
 
-    Matches derivgen.pl's parameter substitutions for this direct rv32e
-    derivative. Reject changes to its inheritance rather than guessing.
+def read_derivatives():
+    """Parse derivlist_polito.txt with the syntax of derivgen.pl.
+
+    'deriv <name> <base> [<parent>]' starts a derivative of config/<base>/config.vh
+    that first takes the overrides of <parent> (a derivative defined above it), then
+    the 'PARAMETER value' lines that follow; a later value of a parameter wins.
     """
-    lines = DERIVLIST.read_text().splitlines()
-    overrides = {}
-    found = False
-    for line in lines:
+    derivatives = {}
+    current = None
+    for number, line in enumerate(DERIVLIST.read_text().splitlines(), 1):
         fields = line.split("#", 1)[0].split()
         if not fields:
             continue
+        where = f"{rel(DERIVLIST)}:{number}"
         if fields[0] in ("deriv", "derive"):
-            if found:
-                break
-            if fields[1] == CONFIG:
-                if fields[2:] != ["rv32e"]:
-                    raise RuntimeError("The selected derivative must inherit directly from rv32e")
-                found = True
-        elif found:
-            overrides[fields[0]] = " ".join(fields[1:])
-    if not found:
-        raise RuntimeError(f"{CONFIG} not found in {rel(DERIVLIST)}")
-    content = (ROOT / "config" / "rv32e" / "config.vh").read_text()
-    for name, value in overrides.items():
+            if len(fields) not in (3, 4):
+                raise RuntimeError(f"{where}: expected 'deriv <name> <base> [<parent>]'")
+            if fields[1] in derivatives:
+                raise RuntimeError(f"{where}: {fields[1]} is defined twice")
+            overrides = []
+            if len(fields) == 4:
+                if fields[3] not in derivatives:
+                    raise RuntimeError(f"{where}: parent {fields[3]} must be defined above")
+                overrides = list(derivatives[fields[3]]["overrides"])
+            current = {"base": fields[2], "overrides": overrides}
+            derivatives[fields[1]] = current
+        elif current is None:
+            raise RuntimeError(f"{where}: parameter before the first 'deriv' line")
+        else:
+            current["overrides"].append((fields[0], " ".join(fields[1:])))
+    return derivatives
+
+
+def generate_config():
+    """Text of config.vh for CONFIG: the base configuration with the overrides
+    applied, as derivgen.pl does. config/deriv is left untouched."""
+    derivatives = read_derivatives()
+    if CONFIG not in derivatives:
+        raise RuntimeError(f"Configuration {CONFIG} not found in {rel(DERIVLIST)}; "
+                           f"available: {', '.join(derivatives)}")
+    derivative = derivatives[CONFIG]
+    content = require_file(ROOT / "config" / derivative["base"] / "config.vh").read_text()
+    for name, value in derivative["overrides"]:
         pattern = rf"(\b{re.escape(name)}\s*=\s*)[^;]*;"
         content, count = re.subn(pattern, lambda match: match[1] + value + ";", content)
         if count != 1:
-            raise RuntimeError(f"Expected exactly one definition of {name}; found {count}")
-    ignore_folder(RUN)
+            raise RuntimeError(f"{CONFIG}: expected exactly one definition of {name} "
+                               f"in config/{derivative['base']}/config.vh; found {count}")
+    return (f"// Generated derivative: {CONFIG} (base {derivative['base']}); "
+            f"sourced from {rel(DERIVLIST)}\n" + content)
+
+
+def config_digest():
+    return hashlib.sha256(generate_config().encode()).hexdigest()
+
+
+def parameters(content):
+    """Values of the localparams of a config.vh, as written there."""
+    return {match[1]: match[2].strip() for match in
+            re.finditer(r"^\s*localparam\b[^=;]*?\b(\w+)\s*=\s*([^;]*);", content, re.M)}
+
+
+def verilog_int(text):
+    text = text.strip().replace("_", "")
+    match = re.fullmatch(r"\d*'([bodhBODH])([0-9a-fA-F]+)", text)
+    if match:
+        return int(match[2], {"b": 2, "o": 8, "d": 10, "h": 16}[match[1].lower()])
+    if re.fullmatch(r"\d+", text):
+        return int(text)
+    raise RuntimeError(f"{CONFIG}: cannot read the value {text!r}")
+
+
+def enabled(values, name):
+    return name in values and verilog_int(values[name]) != 0
+
+
+def check_configuration(values):
+    """Reject combinations that this flow cannot build or test correctly.
+
+    Each rule records a measured failure, not a guess: a configuration that breaks
+    one of them would synthesize, and often simulate, without showing the problem.
+    """
+    problems = []
+    if verilog_int(values.get("XLEN", "0")) != 32 or enabled(values, "E_SUPPORTED") \
+            or not enabled(values, "ZICSR_SUPPORTED"):
+        problems.append("the testbench needs RV32I with Zicsr (XLEN 32, E_SUPPORTED 0, ZICSR_SUPPORTED 1)")
+    if enabled(values, "M_SUPPORTED") and not enabled(values, "ZMMUL_SUPPORTED"):
+        problems.append("M_SUPPORTED needs ZMMUL_SUPPORTED as well: wallypipelinedcore.sv instantiates "
+                        "the multiply/divide unit only when ZMMUL_SUPPORTED is set, so the netlist "
+                        "would have neither multiplier nor divider")
+    if enabled(values, "ICACHE_SUPPORTED") or enabled(values, "DCACHE_SUPPORTED"):
+        problems.append("caches are not supported by testbench/cvw_tb.sv yet: programs do not terminate")
+    if enabled(values, "BPRED_SUPPORTED"):
+        problems.append("branch prediction is not supported by testbench/cvw_tb.sv yet: speculative "
+                        "fetches leave the RAM, and the predictor memories put X on the bus at gate level")
+    if problems:
+        raise RuntimeError(f"Configuration {CONFIG} is not supported:\n  - " + "\n  - ".join(problems))
+
+
+# ISA parameters of config.vh and their names in a GCC -march string (None: no name
+# there). A parameter that is set and missing from this table stops `march`: add it
+# only after compiling a program for it.
+SINGLE_LETTER = "mafdqc"
+ISA_NAMES = {
+    "ZICSR_SUPPORTED": "zicsr", "ZIFENCEI_SUPPORTED": "zifencei",
+    "ZICNTR_SUPPORTED": "zicntr", "ZIHPM_SUPPORTED": "zihpm", "ZICOND_SUPPORTED": "zicond",
+    "ZBA_SUPPORTED": "zba", "ZBB_SUPPORTED": "zbb", "ZBC_SUPPORTED": "zbc", "ZBS_SUPPORTED": "zbs",
+    "ZBKB_SUPPORTED": "zbkb", "ZBKC_SUPPORTED": "zbkc", "ZBKX_SUPPORTED": "zbkx",
+    "ZKND_SUPPORTED": "zknd", "ZKNE_SUPPORTED": "zkne", "ZKNH_SUPPORTED": "zknh",
+    "ZCB_SUPPORTED": "zcb", "ZFH_SUPPORTED": "zfh", "ZFA_SUPPORTED": "zfa",
+    "ZICBOM_SUPPORTED": "zicbom", "ZICBOZ_SUPPORTED": "zicboz", "ZICBOP_SUPPORTED": "zicbop",
+    # Handled below or without a -march name (privilege modes, memory system).
+    "E_SUPPORTED": None, "M_SUPPORTED": None, "ZMMUL_SUPPORTED": None,
+    "ZAAMO_SUPPORTED": None, "ZALRSC_SUPPORTED": None, "F_SUPPORTED": None,
+    "D_SUPPORTED": None, "Q_SUPPORTED": None, "ZCA_SUPPORTED": None, "ZCF_SUPPORTED": None,
+    "ZCD_SUPPORTED": None, "ZICCLSM_SUPPORTED": None, "S_SUPPORTED": None, "U_SUPPORTED": None,
+    "SSTC_SUPPORTED": None, "SV32_SUPPORTED": None, "SV39_SUPPORTED": None,
+    "SV48_SUPPORTED": None, "SV57_SUPPORTED": None, "SVPBMT_SUPPORTED": None,
+    "SVNAPOT_SUPPORTED": None, "SVINVAL_SUPPORTED": None, "SVADU_SUPPORTED": None,
+}
+# Parameters named *_SUPPORTED that are not ISA extensions.
+NOT_ISA = re.compile(r"(BUS|DCACHE|ICACHE|BPRED|VECTORED_INTERRUPTS|BIGENDIAN|DTIM|IROM|BOOTROM|"
+                     r"UNCORE_RAM|EXT_MEM|EXT_IO|CLINT|GPIO|UART|PLIC|SDC|SPI|PWM)_SUPPORTED$")
+
+
+def march(values):
+    """GCC -march string of the configuration, in canonical order (single letters
+    in the order imafdqc, then Z extensions by category and name)."""
+    letters = "rv32" + ("e" if enabled(values, "E_SUPPORTED") else "i")
+    extensions = []
+    if enabled(values, "M_SUPPORTED"):
+        letters += "m"
+    elif enabled(values, "ZMMUL_SUPPORTED"):
+        extensions.append("zmmul")
+    if enabled(values, "ZAAMO_SUPPORTED") and enabled(values, "ZALRSC_SUPPORTED"):
+        letters += "a"
+    elif enabled(values, "ZAAMO_SUPPORTED") or enabled(values, "ZALRSC_SUPPORTED"):
+        raise RuntimeError("march: only one of Zaamo and Zalrsc is not supported here yet")
+    for name, letter in (("F_SUPPORTED", "f"), ("D_SUPPORTED", "d"), ("Q_SUPPORTED", "q")):
+        if enabled(values, name):
+            letters += letter
+    if enabled(values, "ZCA_SUPPORTED"):
+        if (enabled(values, "ZCF_SUPPORTED") != enabled(values, "F_SUPPORTED")
+                or enabled(values, "ZCD_SUPPORTED") != enabled(values, "D_SUPPORTED")):
+            raise RuntimeError("march: Zca without the matching Zcf/Zcd is not supported here yet")
+        letters += "c"
+    unknown = []
+    for name, value in values.items():
+        if not name.endswith("_SUPPORTED") or NOT_ISA.match(name) or not enabled(values, name):
+            continue
+        if name not in ISA_NAMES:
+            unknown.append(name)
+        elif ISA_NAMES[name]:
+            extensions.append(ISA_NAMES[name])
+    if unknown:
+        raise RuntimeError(f"march: no -march name known for {', '.join(sorted(unknown))}")
+    order = "imafdqlcbkjtpvh"
+    extensions.sort(key=lambda name: (order.index(name[1]) if name[1] in order else len(order), name))
+    return "_".join([letters] + extensions)
+
+
+def write_config():
+    """Generate config.vh of the selected derivative under run/<config>/config/."""
+    content = generate_config()
+    check_configuration(parameters(content))
+    ignore_folder(RUN_ROOT)
     folder = RUN / "config"
     folder.mkdir(parents=True, exist_ok=True)
-    path = folder / "config.vh"
-    path.write_text(f"// Generated derivative: {CONFIG}; sourced from {rel(DERIVLIST)}\n" + content)
+    (folder / "config.vh").write_text(content)
     return folder
 
+
+# --- Simulation and synthesis ----------------------------------------------
 
 def source_files(mode):
     files = [ROOT / "src" / "cvw.sv"]
@@ -176,10 +346,11 @@ def digest(path):
 
 
 def synthesis_inputs():
+    """Source files of a synthesis. The configuration enters as config_digest():
+    adding a derivative to derivlist_polito.txt does not invalidate the others."""
     files = source_files("rtl")[:-1]
     files += [path for path in sorted((ROOT / "src").rglob("*"))
               if path.is_file() and path.suffix in (".vh", ".svh")]
-    files += [DERIVLIST, ROOT / "config" / "rv32e" / "config.vh"]
     files += sorted((ROOT / "config" / "shared").glob("*.vh"))
     files += [ROOT / "synthDC" / "scripts" / name
               for name in ("cvw_wrapper.sv", "cvw_synth.tcl")]
@@ -191,8 +362,9 @@ def validate_synthesized_gate():
     if not manifest.exists():
         return  # Supplied prebuilt netlist predates synthesis provenance.
     record = json.loads(manifest.read_text())
-    if record["inputs"] != synthesis_inputs():
-        raise RuntimeError("RTL/configuration or synthesis scripts changed. Run bash run_synthesis.sh first.")
+    if record["inputs"] != synthesis_inputs() or record.get("config_sha256") != config_digest():
+        raise RuntimeError(f"RTL, configuration {CONFIG} or synthesis scripts changed. "
+                           f"Run bash run_synthesis.sh --config {CONFIG} first.")
     for name, expected in record["outputs"].items():
         if digest(GATE / name) != expected:
             raise RuntimeError(f"Synthesized gate artifact changed: {name}. Rerun synthesis.")
@@ -202,13 +374,15 @@ def synthesize(args):
     require_tools(args.dc_shell)
     db = require_file(args.db.expanduser().resolve())
     model = require_file(args.techlib.expanduser().resolve())
+    generated_config = write_config()
     if args.check:
-        print(f"DC executable: {shutil.which(args.dc_shell)}\nNangate timing DB: {db}\nSimulation model: {model}")
+        print(f"Configuration: {CONFIG}\nDC executable: {shutil.which(args.dc_shell)}\n"
+              f"Nangate timing DB: {db}\nSimulation model: {model}")
         print("File/tool preflight passed. Synthesis and license checkout have not been run.")
         return
 
     inputs = synthesis_inputs()
-    generated_config = write_config()
+    configuration = config_digest()
     folder = unique_run(RUN / "synth")
     for name in ("config", "mapped", "reports", "WORK", "alib"):
         (folder / name).mkdir()
@@ -234,7 +408,8 @@ def synthesize(args):
     (folder / "sources.tcl").write_text(
         "set cvw_sources [list " + " ".join(tcl_path(path) for path in sources) + "]\n" +
         "set cvw_include_dirs [list " + " ".join(tcl_path(path) for path in include_dirs) + "]\n")
-    record = {"config": CONFIG, "frequency_mhz": args.freq_mhz, "cores": args.cores,
+    record = {"config": CONFIG, "config_sha256": configuration,
+              "frequency_mhz": args.freq_mhz, "cores": args.cores,
               "inputs": inputs, "timing_db": str(db), "timing_db_sha256": digest(folder / "timing.db"),
               "simulation_model": str(model), "run": str(folder)}
     (folder / "inputs.json").write_text(json.dumps(record, indent=2) + "\n")
@@ -254,7 +429,7 @@ def synthesize(args):
             raise RuntimeError(f"Synthesis output is empty: {name}")
     if not re.search(r"^\s*module\s+wallypipelinedcore_gate\s*\(", (mapped / "wallypipelinedcore.sv").read_text(), re.M):
         raise RuntimeError("Mapped netlist does not export wallypipelinedcore_gate")
-    if inputs != synthesis_inputs():
+    if inputs != synthesis_inputs() or configuration != config_digest():
         raise RuntimeError("Inputs changed during synthesis. Active gate files were not replaced; rerun synthesis.")
     record["outputs"] = {name: digest(mapped / name) for name in output_names}
     record["elapsed_seconds"] = time.monotonic() - start
@@ -280,10 +455,15 @@ def synthesize(args):
             (RUN / simulator / "latest_gate.json").unlink()
         except FileNotFoundError:
             pass
-    print(f"\nSynthesis installed in {GATE}\nDC elapsed seconds: {record['elapsed_seconds']:.3f}\nReports and input snapshots: {folder}")
+    print(f"\nSynthesis of {CONFIG} installed in {GATE}\nDC elapsed seconds: {record['elapsed_seconds']:.3f}\n"
+          f"Reports and input snapshots: {folder}")
     if backup.exists():
         print(f"Previous gate files: {backup}")
     print("Next run RTL and gate simulations, then regenerate Z01X coverage.")
+
+
+def internal_program(firmware):
+    return firmware == ROOT / "sbst" / "sbst.hex"
 
 
 def software_inputs(main_file):
@@ -294,21 +474,24 @@ def software_inputs(main_file):
 
 
 def validate_software(firmware):
-    if firmware != ROOT / "sbst" / "sbst.hex":
-        return  # External images are the caller's responsibility.
+    if not internal_program(firmware):
+        return  # External programs (for instance a test suite) are built by their own Makefile.
     stamp = require_file(ROOT / "sbst" / "sbst.build.json")
     record = json.loads(stamp.read_text())
     if record["inputs"] != software_inputs(ROOT / record["main"]):
         raise RuntimeError("SBST sources or outputs changed. Run bash compile_sbst.sh first.")
+    if record.get("config", DEFAULT_CONFIG) != CONFIG:
+        raise RuntimeError(f"sbst/ was compiled for {record.get('config', DEFAULT_CONFIG)}. "
+                           f"Run bash compile_sbst.sh CONFIG={CONFIG} first.")
 
 
 def gate_inputs(firmware):
     # Includes program sources so editing without recompiling is also caught.
-    files = [NETLIST, LIBRARY, TB / "cvw_tb.sv", Path(__file__).resolve(), firmware,
-             DERIVLIST, ROOT / "config" / "rv32e" / "config.vh"]
+    files = [NETLIST, LIBRARY, TB / "cvw_tb.sv", Path(__file__).resolve(), firmware]
     files += sorted((ROOT / "config" / "shared").glob("*.vh"))
-    files += [path for path in sorted((ROOT / "sbst").iterdir())
-              if path.suffix in (".S", ".c", ".ld", ".h") or path.name == "Makefile"]
+    if internal_program(firmware):
+        files += [path for path in sorted((ROOT / "sbst").iterdir())
+                  if path.suffix in (".S", ".c", ".ld", ".h") or path.name == "Makefile"]
     # The ELF is not loaded by the HDL, but is kept in sync for disassembly.
     if firmware.with_suffix(".elf").exists():
         files.append(firmware.with_suffix(".elf"))
@@ -317,11 +500,13 @@ def gate_inputs(firmware):
     files += [ROOT / relative for relative in synthesis_inputs()]
     if (GATE / "synthesis.json").exists():
         files.append(GATE / "synthesis.json")
-    return {rel(path): digest(path) for path in files}
+    inputs = {rel(path): digest(path) for path in files}
+    inputs[f"configuration {CONFIG}"] = config_digest()
+    return inputs
 
 
 def unique_run(parent):
-    ignore_folder(RUN)
+    ignore_folder(RUN_ROOT)
     parent.mkdir(parents=True, exist_ok=True)
     folder = parent / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     folder.mkdir()
@@ -342,13 +527,12 @@ def simulate(args):
         raise RuntimeError("--do-file is a Questa Tcl feature")
     if args.do_file:
         require_file(args.do_file.resolve())
-    # Invalidate the previously selected trace before attempting a new gate run.
-    latest = RUN / args.sim / "latest_gate.json"
-    if args.mode == "gate":
-        try:
-            latest.unlink()
-        except FileNotFoundError:
-            pass
+    # Invalidate the previously selected trial before attempting a new run.
+    latest = RUN / args.sim / f"latest_{args.mode}.json"
+    try:
+        latest.unlink()
+    except FileNotFoundError:
+        pass
     folder = build(args.mode, args.sim)
     trial = unique_run(RUN / args.sim / args.mode)
     inputs = gate_inputs(firmware) if args.mode == "gate" else None
@@ -371,24 +555,33 @@ def simulate(args):
         if not args.gui:
             script += ["if {[file exists PASS]} {quit -force -code 0} else {quit -force -code 1}"]
         (trial / "simulate.do").write_text("\n".join(script) + "\n")
-        run(["vsim", *([] if args.gui else ["-c"]), "-lib", folder / "work",
-             "cvw_tb", "-voptargs=+acc", "-wlf", "waves.wlf", "+notimingchecks",
-             "+dumpports+nocollapse", *plusargs, "-do", "do simulate.do"],
-            trial, trial / "simulation.log")
+        command = ["vsim", *([] if args.gui else ["-c"]), "-lib", folder / "work",
+                   "cvw_tb", "-voptargs=+acc", "-wlf", "waves.wlf", "+notimingchecks",
+                   "+dumpports+nocollapse", *plusargs, "-do", "do simulate.do"]
     else:
-        run([folder / "simv", *(["-gui"] if args.gui else []), *plusargs],
-            trial, trial / "simulation.log")
-    require_file(trial / "PASS")
-    if args.mode == "gate" and not args.gui and not args.do_file:
+        command = [folder / "simv", *(["-gui"] if args.gui else []), *plusargs]
+    try:
+        run(command, trial, trial / "simulation.log")
+        passed = (trial / "PASS").is_file()
+    except RuntimeError:
+        passed = False
+    # Record the trial even when it fails, so that its stores.log can be inspected;
+    # only a passing nogui gate trial carries the trace that Z01X accepts.
+    record = {"config": CONFIG, "simulator": args.sim, "mode": args.mode, "passed": passed,
+              "trial": rel(trial), "firmware": rel(firmware),
+              "firmware_sha256": digest(trial / "firmware.hex")}
+    if passed and args.mode == "gate" and not args.gui and not args.do_file:
         require_file(trial / "core.evcd")
         if (trial / "core.evcd").stat().st_size == 0:
             raise RuntimeError("Gate simulator produced an empty EVCD")
         if inputs != gate_inputs(firmware):
             raise RuntimeError("Inputs changed during the simulation. Rerun before fault simulation.")
-        record = {"simulator": args.sim, "firmware": rel(firmware), "inputs": inputs,
-                  "trace": rel(trial / "core.evcd"), "trace_sha256": digest(trial / "core.evcd")}
-        latest.write_text(json.dumps(record, indent=2) + "\n")
-    print(f"\nTrial passed. Artifacts: {trial}")
+        record.update({"inputs": inputs, "trace": rel(trial / "core.evcd"),
+                       "trace_sha256": digest(trial / "core.evcd")})
+    latest.write_text(json.dumps(record, indent=2) + "\n")
+    if not passed:
+        raise RuntimeError(f"Simulation failed ({CONFIG}); see {trial / 'simulation.log'}")
+    print(f"\nTrial passed ({CONFIG}). Artifacts: {trial}")
 
 
 def verify_good_machine(log):
@@ -410,9 +603,11 @@ def fault_simulate(args):
     validate_synthesized_gate()
     latest = require_file(RUN / args.sim / "latest_gate.json")
     record = json.loads(latest.read_text())
+    if "trace" not in record:
+        raise RuntimeError("The last gate-level run failed or wrote no EVCD: rerun bash run_gate_nogui.sh.")
     firmware = ROOT / record["firmware"]  # an absolute path stays absolute
     if record["inputs"] != gate_inputs(firmware):
-        raise RuntimeError("Gate trace is stale. Recompile SBST and rerun the gate simulation.")
+        raise RuntimeError("Gate trace is stale. Recompile the program and rerun the gate simulation.")
     trace = ROOT / record["trace"]
     if digest(trace) != record["trace_sha256"]:
         raise RuntimeError("Gate trace changed after simulation; rerun the gate simulation.")
@@ -441,21 +636,25 @@ def fault_simulate(args):
     require_file(folder / "cvw_coverage.sff")
     elapsed = time.monotonic() - start
     (folder / "runtime.txt").write_text(f"Compile + replay + fault simulation + report: {elapsed:.3f} seconds\n")
-    print(f"\nFault flow complete in {elapsed:.3f}s. Reports: {folder}")
+    (RUN / "zoix" / "latest.json").write_text(json.dumps({
+        "config": CONFIG, "run": rel(folder), "faults": rel(sff),
+        "firmware": record["firmware"], "firmware_sha256": record.get("firmware_sha256"),
+        "trial": record.get("trial")}, indent=2) + "\n")
+    print(f"\nFault flow complete in {elapsed:.3f}s ({CONFIG}). Reports: {folder}")
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command")
-    build_parser = sub.add_parser("build")
+    build_parser = sub.add_parser("build", help="Compile the RTL or gate-level design for simulation")
     build_parser.add_argument("mode", choices=("rtl", "gate", "all"), nargs="?", default="all")
-    sim_parser = sub.add_parser("sim")
+    sim_parser = sub.add_parser("sim", help="Simulate a program on the RTL or on the netlist")
     sim_parser.add_argument("mode", choices=("rtl", "gate"))
     sim_parser.add_argument("--gui", action="store_true")
     sim_parser.add_argument("--firmware", type=Path, default=ROOT / "sbst" / "sbst.hex")
     sim_parser.add_argument("--max-cycles", type=int, default=100000)
     sim_parser.add_argument("--do-file", type=Path, help="Questa Tcl to execute before run -all")
-    fault_parser = sub.add_parser("fault")
+    fault_parser = sub.add_parser("fault", help="Z01X fault simulation of the last gate-level run")
     fault_parser.add_argument("--faults", type=Path, default=ZOIX / "faults.sff")
     stamp_parser = sub.add_parser("stamp", help="Internal Makefile completion record")
     stamp_parser.add_argument("--main", type=Path, required=True)
@@ -463,30 +662,51 @@ def main():
     synth_parser.add_argument("--cores", type=int, default=1)
     synth_parser.add_argument("--freq-mhz", type=float, default=1500.0)
     synth_parser.add_argument("--dc-shell", default=os.environ.get("DC_SHELL", "dc_shell-xg-t"))
-    synth_parser.add_argument("--db", type=Path, default=find_library("CVW_SYNTH_DB", DB_NAME))
-    synth_parser.add_argument("--techlib", type=Path,
-                              default=find_library("LIBRARY_SIM_PATH", MODEL_NAME, preferred=LIBRARY))
+    synth_parser.add_argument("--db", type=Path, default=None)
+    synth_parser.add_argument("--techlib", type=Path, default=None)
     synth_parser.add_argument("--check", action="store_true", help="Check tool/library paths without running synthesis")
-    sub.add_parser("clean", help="Remove run/ and the compiled SBST; sources and gate/ are kept")
+    sub.add_parser("clean", help="Remove run/ (all configurations) and the compiled SBST; sources and gate/ are kept")
+    march_parser = sub.add_parser("march", help="Print the GCC -march string of the configuration")
+    sub.add_parser("configs", help="List the course configurations")
+    sub.add_parser("toolchain", help="Print the prefix of the RISC-V GCC toolchain")
+    for command_parser in (build_parser, sim_parser, fault_parser, stamp_parser, synth_parser, march_parser):
+        command_parser.add_argument("--config", default=os.environ.get("CVW_CONFIG", DEFAULT_CONFIG),
+                                    help="course configuration (a derivative of config/derivlist_polito.txt)")
     for command_parser in (build_parser, sim_parser, fault_parser):
         command_parser.add_argument("--sim", choices=("questa", "vcs"), default=os.environ.get("SIM", "questa"))
     args = parser.parse_args()
     if args.command is None:
-        parser.error("a command is required: build, sim, fault, synth, clean, or stamp")
+        parser.error("a command is required: build, sim, fault, synth, clean, march, configs, toolchain, or stamp")
+    if hasattr(args, "config"):
+        select_config(args.config)
     if args.command == "clean":
-        shutil.rmtree(RUN, ignore_errors=True)
+        shutil.rmtree(RUN_ROOT, ignore_errors=True)
         run(["make", "-C", ROOT / "sbst", "clean"], ROOT, Path(os.devnull))
+        return
+    if args.command == "toolchain":
+        print(toolchain_prefix())
+        return
+    if args.command == "configs":
+        for name, derivative in read_derivatives().items():
+            print(name)
+        return
+    if args.command == "march":
+        values = parameters(generate_config())
+        check_configuration(values)
+        print(march(values))
         return
     if args.command == "synth":
         if args.cores <= 0:
             parser.error("--cores must be positive")
         if not math.isfinite(args.freq_mhz) or args.freq_mhz <= 0:
             parser.error("--freq-mhz must be finite and positive")
+        args.db = args.db or find_library("CVW_SYNTH_DB", DB_NAME)
+        args.techlib = args.techlib or find_library("LIBRARY_SIM_PATH", MODEL_NAME, preferred=LIBRARY)
         synthesize(args)
         return
     if args.command == "stamp":
         main_file = args.main.resolve()
-        record = {"main": rel(main_file), "inputs": software_inputs(main_file)}
+        record = {"main": rel(main_file), "config": CONFIG, "inputs": software_inputs(main_file)}
         (ROOT / "sbst" / "sbst.build.json").write_text(json.dumps(record, indent=2) + "\n")
         return
     if args.sim not in ("questa", "vcs"):

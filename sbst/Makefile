@@ -1,21 +1,23 @@
-# RISC-V GCC with the rv32i/ilp32 multilib. Override with CROSS_COMPILE=<prefix>.
-# Otherwise use the first installed course toolchain, then riscv64-unknown-elf- on PATH.
-TOOLCHAIN_DIRS = /opt/riscv-2023.10.18/bin /opt/cvw_toolchain/bin
-CROSS_COMPILE ?= $(patsubst %gcc,%,$(firstword $(wildcard $(addsuffix /riscv64-unknown-elf-gcc,$(TOOLCHAIN_DIRS)))))
-ifeq ($(strip $(CROSS_COMPILE)),)
-CROSS_COMPILE = riscv64-unknown-elf-
+# Course configuration (bin/run_cvw.py configs); -march follows its extensions.
+CONFIG ?= syn_polito_rv32e
+MARCH := $(shell python3 ../bin/run_cvw.py march --config $(CONFIG))
+ifeq ($(strip $(MARCH)),)
+$(error Unknown or unsupported configuration $(CONFIG))
 endif
+# RISC-V GCC with the rv32i/ilp32 multilib. Override with CROSS_COMPILE=<prefix>.
+# Otherwise bin/run_cvw.py toolchain: the first installed course toolchain, then PATH.
+CROSS_COMPILE ?= $(shell python3 ../bin/run_cvw.py toolchain)
 MAIN ?= main.S
 PROGRAM = sbst
 SOURCES = crt0.S vectors.S sbst_boot.S $(MAIN)
-CFLAGS = -march=rv32i_zicsr -mabi=ilp32 -mcmodel=medany -msmall-data-limit=0 \
+CFLAGS = -march=$(MARCH) -mabi=ilp32 -mcmodel=medany -msmall-data-limit=0 \
 	-O0 -g -ffreestanding -fno-builtin -fno-pic -fno-stack-protector
 LDFLAGS = -nostdlib -nostartfiles -static -Wl,--build-id=none -Wl,--no-relax \
 	-Wl,-Map=$(PROGRAM).map -T link.ld
 
 .PHONY: all clean FORCE
 all: $(PROGRAM).hex $(PROGRAM).objdump $(PROGRAM).sections $(PROGRAM).symbols
-	python3 ../bin/run_cvw.py stamp --main "$(MAIN)"
+	python3 ../bin/run_cvw.py stamp --main "$(MAIN)" --config $(CONFIG)
 
 # Always relink this tiny program so switching MAIN or toolchain cannot reuse
 # an ELF built with different options. No libc or toolchain startup is linked.

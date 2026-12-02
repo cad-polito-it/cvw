@@ -67,11 +67,17 @@ module cvw_tb;
   endfunction
 
   initial begin
+    // Course configurations (config/derivlist_polito.txt): RV32I + Zicsr on the
+    // AHB bus, reset at the start of RAM; any ISA extension on top of that.
     if (P.XLEN != 32 || P.AHBW != 32 || P.PA_BITS != 34 ||
-        P.E_SUPPORTED || !P.ZICSR_SUPPORTED || P.M_SUPPORTED ||
-        P.ICACHE_SUPPORTED || P.DCACHE_SUPPORTED ||
+        P.E_SUPPORTED || !P.ZICSR_SUPPORTED ||
         P.RESET_VECTOR != 64'h80000000)
       $fatal(1, "Unsupported core configuration");
+    // Not supported yet: with caches programs do not terminate; with branch
+    // prediction the core fetches outside RAM and, at gate level, the predictor
+    // memories put X on the bus.
+    if (P.ICACHE_SUPPORTED || P.DCACHE_SUPPORTED || P.BPRED_SUPPORTED)
+      $fatal(1, "Unsupported core configuration: caches and branch prediction");
     if (!$value$plusargs("firmware=%s", firmware))
       $fatal(1, "Missing +firmware=/absolute/path/sbst.hex");
     if ($value$plusargs("max_cycles=%d", max_cycles)) begin end
@@ -157,7 +163,8 @@ module cvw_tb;
               extended_memory[offset + lane] = HWDATA[8*lane +: 8];
           end
         end
-        $fdisplay(stores_fd, "%0t addr=%h data=%h mask=%h", $time, address_d, HWDATA, HWSTRB);
+        // cycle: clock cycles since reset, as in "CVW PASS ... cycles=" below.
+        $fdisplay(stores_fd, "%0t addr=%h data=%h mask=%h cycle=%0d", $time, address_d, HWDATA, HWSTRB, cycles);
         $fflush(stores_fd);
         if (address_d == TOHOST) begin
           if (size_d != 2 || HWSTRB != 4'hf)

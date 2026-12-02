@@ -1,16 +1,33 @@
 # CVW for the Testing and Fault Tolerance labs
 
-This branch (`tft_lab`) is the upstream CORE-V Wally `main` plus a self-contained
+This branch (`tft_sbst`) is the upstream CORE-V Wally `main` plus a self-contained
 flow for software-based self-test (SBST) and Z01X functional fault simulation,
 used in the labs of *Testing and Fault Tolerance* (01RKZYG, Politecnico di Torino).
+It extends the flow of the labs (branch `tft_lab`) to several core configurations.
 It only adds files: merging a newer upstream `main` never conflicts.
 
-## Core configuration
+## Core configurations
 
-`syn_polito_rv32e`, defined in `config/derivlist_polito.txt`: RV32I + Zicsr,
-no M extension, no caches, user mode, no PMP, AHB bus, reset vector
-`0x80000000`. `bin/run_cvw.py` generates its `config.vh` under `run/config/`;
-`make deriv` is not needed. `testbench/cvw_tb.sv` stops on any other configuration.
+The course configurations are the derivatives of `config/derivlist_polito.txt`
+(`python3 bin/run_cvw.py configs`). Every command takes `--config <name>`
+(default: the `CVW_CONFIG` environment variable, else `syn_polito_rv32e`):
+
+| Configuration | Core |
+| --- | --- |
+| `syn_polito_rv32e` | RV32I + Zicsr, no M extension, no caches, user mode, no PMP, AHB bus, reset vector `0x80000000` (the labs) |
+| `syn_polito_rv32im` | the same plus the M extension (multiply and divide, 2 bits per cycle) |
+
+`bin/run_cvw.py` generates the `config.vh` of the selected configuration under
+`run/<config>/config/`, as `derivgen.pl` would; `make deriv` is not needed. It
+refuses combinations known to break the flow: `M_SUPPORTED` without
+`ZMMUL_SUPPORTED` (the netlist would have no multiply/divide unit), caches and
+branch prediction (`testbench/cvw_tb.sv` does not support them yet).
+`python3 bin/run_cvw.py march --config <name>` prints the GCC `-march` string of
+a configuration.
+
+The self-test suite of the course, [`cvw-sbst`](https://github.com/cad-polito-it/cvw-sbst),
+is cloned inside this checkout and drives these commands with its own programs
+(`--firmware`).
 
 ## Requirements
 
@@ -38,7 +55,17 @@ bash run_gate_nogui.sh            # gate-level simulation; writes the core-port 
 bash run_zoix_fsim.sh             # Z01X: compile, good-machine replay, fault simulation
 ```
 
-Synthesis is needed once, and again only after RTL or configuration changes.
+For another configuration add `--config <name>` to each script, and
+`CONFIG=<name>` to `compile_sbst.sh` (which takes `-march` from the configuration):
+
+```bash
+bash run_synthesis.sh --config syn_polito_rv32im      # into gate/syn_polito_rv32im/
+bash compile_sbst.sh CONFIG=syn_polito_rv32im
+bash run_rtl_nogui.sh --config syn_polito_rv32im
+```
+
+Synthesis is needed once per configuration, and again only after RTL changes
+or changes to that configuration.
 Each command checks that its inputs are current: for instance, the gate
 simulation refuses a program that was edited but not recompiled, and Z01X
 refuses an eVCD older than the program or the netlist.
@@ -49,9 +76,9 @@ refuses an eVCD older than the program or the netlist.
 | `sbst/` (lab programs) | data-driven tests: `add_test.S` (table `add_vectors.inc`), `shift_test.S` (table `shift_vectors.inc`), `addsub_test.S`; build with `bash compile_sbst.sh MAIN=add_test.S`. Each table also sets `OBSERVE` (store every result, a signature, or nothing). Ready tables in `sbst/vectors/` |
 | `zoix/` | `faults.sff` (fault list: the ALU by default), `faults_adder.sff`, `faults_shifter.sff`, `faults_regfile.sff`, `faults_core.sff` (use with `bash run_zoix_fsim.sh --faults <file>`), `strobe.sv` (AHB outputs, every cycle), `fsim.fmsh` |
 | `atpg/`, `bin/stil2vectors.py` | optional: ATPG of the ALU adder with TestMAX (`tmax.sh` of the labs) and conversion of the STIL patterns into a table for `add_test.S` or `addsub_test.S` |
-| `testbench/` | `cvw_tb.sv` (one core, RTL or gate, zero-wait AHB memory, exit mailbox `tohost` at `0x80040000`), `waves.tcl` |
+| `testbench/` | `cvw_tb.sv` (one core, RTL or gate, zero-wait AHB memory, exit mailbox `tohost` at `0x80040000`; every store in `stores.log` with its clock cycle), `waves.tcl` |
 | `synthDC/scripts/` | `cvw_synth.tcl`, `cvw_wrapper.sv` (hierarchical compile that keeps `ieu/dp/alu` and `ieu/dp/regf`) |
-| `run/` | every result, in timestamped folders (`questa/`, `zoix/`, `synth/`); not versioned |
+| `run/<config>/` | every result of a configuration, in timestamped folders (`questa/`, `zoix/`, `synth/`); `questa/latest_rtl.json` and `latest_gate.json` name the last trial, `zoix/latest.json` the last fault simulation; not versioned |
 
 The program ends by returning from `main`: `_exit` writes `(status << 1) | 1`
 to `tohost`, and the testbench passes only on exit status 0.
